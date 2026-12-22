@@ -1,0 +1,114 @@
+name: build-engine
+# Builds the ONE Code-OSS engine (web/remote server, linux-arm64, includes its own matching Node.js) and publishes it as a
+# release; then triggers the APK build so the app picks it up automatically. Slow (roughly 40-90 min). Needs a public repo
+# (free arm64 runner).
+on:
+  workflow_dispatch:
+    inputs:
+      vscode_tag:
+        description: "microsoft/vscode release tag to build (must exist, e.g. 1.96.4)"
+        required: true
+        default: "1.96.4"
+      statusbar_height:
+        description: "Default status bar height in px (VS Code default is 22; 0 = leave unchanged). The app overrides it at runtime."
+        required: true
+        default: "33"
+permissions:
+  contents: write
+  actions: write
+jobs:
+  engine:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.vscode_tag }}
+    steps:
+      - name: Native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config python3 libx11-dev libxkbfile-dev libsecret-1-dev libkrb5-dev jq xz-utils
+      - name: Fetch Code-OSS source
+        run: git clone --depth 1 --branch "$TAG" https://github.com/microsoft/vscode.git vscode
+      - uses: actions/setup-node@v4
+        with: { node-version-file: vscode/.nvmrc }
+      - name: Taller status bar (layout-safe patch of the Code-OSS source; height is read from the page URL ?sbh=)
+        working-directory: vscode
+        run: |
+          H="${{ inputs.statusbar_height }}"
+          if [ "$H" = "0" ]; then echo "status bar left unchanged"; exit 0; fi
+          TS="$(find src/vs/workbench/browser/parts/statusbar -name statusbarPart.ts | head -n1)"
+          CSS="$(find src/vs/workbench/browser/parts/statusbar -name statusbarpart.css | head -n1)"
+          [ -n "$TS" ] && [ -n "$CSS" ] || { echo "::error::status bar sources not found for this tag"; exit 1; }
+          grep -nE '= 22;' "$TS" || { echo "::error::no '= 22;' height in $TS - patch must be updated for this VS Code version (or set statusbar_height to 0)"; exit 1; }
+          grep -n '22px' "$CSS" || { echo "::error::no 22px in $CSS - patch must be updated for this VS Code version"; exit 1; }
+          # height = ?sbh=<px> from the URL (the Android app passes it), else the default below. No rebuild needed to change it later.
+          sed -i -E "s#= 22;#= (parseInt(new URLSearchParams(globalThis.location?.search ?? '').get('sbh') ?? '', 10) || ${H});#g" "$TS"
+          sed -i -E "s/\\b22px/var(--sbh, ${H}px)/g" "$CSS"
+          git diff --stat
+          git diff -U0 | grep '^[+-]' | head -30
+      - name: Open VSX as extension gallery (Code-OSS builds may not use Microsoft's marketplace)
+        working-directory: vscode
+        run: |
+          jq '.extensionsGallery = {
+                serviceUrl: "https://open-vsx.org/vscode/gallery",
+                itemUrl: "https://open-vsx.org/vscode/item",
+                resourceUrlTemplate: "https://open-vsx.org/vscode/unpkg/{publisher}/{name}/{version}/{path}" }' \
+             product.json > product.new && mv product.new product.json
+      - name: Install dependencies
+        working-directory: vscode
+        env:
+          GITHUB_TOKEN: ${{ github.token }}          # @vscode/ripgrep downloads from the GitHub API; anonymous calls get 403
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"          # the web server build needs no Electron
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+        run: |
+          for i in 1 2 3; do
+            npm ci && exit 0
+            echo "npm ci failed (attempt $i), retrying in 20s"; sleep 20
+          done
+          echo "::error::npm ci failed 3 times"; exit 1
+      - name: Build web server (REH) for linux-arm64
+        working-directory: vscode
+        env:
+          NODE_OPTIONS: "--max-old-space-size=8192"
+          GITHUB_TOKEN: ${{ github.token }}
+        run: npm run gulp vscode-reh-web-linux-arm64-min
+      - name: Validate and package
+        run: |
+          D=vscode-reh-web-linux-arm64
+          test -f "$D/out/server-main.js" || { echo "ERROR: server-main.js missing"; exit 1; }
+          test -x "$D/node" || { echo "ERROR: bundled node missing"; exit 1; }
+          tar -cJf engine.tar.xz "$D"
+          sha256sum engine.tar.xz > engine.tar.xz.sha256
+          ls -lh engine.tar.xz
+      - name: Keep the built engine (so a failed publish never needs a 35-minute rebuild)
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-package
+          path: |
+            engine.tar.xz
+            engine.tar.xz.sha256
+          retention-days: 7
+          compression-level: 0
+
+  # Separate job: if publishing fails, use "Re-run failed jobs" - it reuses the artifact and does NOT rebuild.
+  publish:
+    needs: engine
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.vscode_tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine-package
+      - name: Publish engine release
+        run: |
+          ls -l engine.tar.xz engine.tar.xz.sha256
+          if gh release view "engine-$TAG" >/dev/null 2>&1; then
+            echo "replacing existing release engine-$TAG"
+            gh release delete "engine-$TAG" --cleanup-tag -y
+          fi
+          gh release create "engine-$TAG" engine.tar.xz engine.tar.xz.sha256 \
+            --title "Code-OSS engine $TAG (linux-arm64)" --notes "Built from microsoft/vscode $TAG" --latest=false
+      - name: Trigger APK build
+        run: gh workflow run build.yml --ref main

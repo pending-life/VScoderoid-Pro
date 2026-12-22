@@ -1,0 +1,117 @@
+name: build
+# Every push to main -> signed APK -> published as a GitHub Release (download it on the phone and install over the old app).
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: build
+  cancel-in-progress: true
+jobs:
+  # Debian 13 arm64 rootfs, built once from the official debian:trixie-slim image on a native arm64 runner and
+  # published as release "rootfs-trixie". (Delete that release to force a rebuild.)
+  rootfs:
+    runs-on: ubuntu-24.04-arm
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Skip if rootfs release already exists
+        id: chk
+        run: |
+          if gh release view rootfs-trixie --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"; echo "rootfs-trixie already exists"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build rootfs from debian:trixie-slim
+        if: steps.chk.outputs.skip == 'false'
+        run: |
+          cat > Dockerfile <<'DOCKER'
+          FROM debian:trixie-slim
+          RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              ca-certificates curl git procps less locales xz-utils openssh-client bash-completion \
+              && rm -rf /var/lib/apt/lists/*
+          DOCKER
+          sed -i 's/^          //' Dockerfile
+          docker build -t vsc-rootfs .
+          docker run --rm vsc-rootfs uname -m
+          CID="$(docker create vsc-rootfs)"
+          docker export "$CID" | xz -T0 -6 > rootfs.tar.xz
+          test -s rootfs.tar.xz
+          sha256sum rootfs.tar.xz > rootfs.tar.xz.sha256
+          ls -lh rootfs.tar.xz
+      - name: Publish rootfs release
+        if: steps.chk.outputs.skip == 'false'
+        run: |
+          gh release create rootfs-trixie rootfs.tar.xz rootfs.tar.xz.sha256 --repo "${{ github.repository }}" \
+            --title "Debian 13 arm64 rootfs" --notes "debian:trixie-slim + base packages" --latest=false
+
+  apk:
+    needs: rootfs
+    runs-on: ubuntu-24.04
+    env:
+      # BETA/testing: the keystore is committed in the repo (signing/beta.keystore) so no secrets are needed.
+      # Same key every build => each new APK installs as an update over the old one.
+      KEY_PASSWORD: vscoderoid-beta
+      KEYSTORE_PATH: ${{ github.workspace }}/signing/beta.keystore
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - name: Tools for proot packaging
+        run: sudo apt-get update && sudo apt-get install -y patchelf binutils
+
+      - name: Check signing key is present
+        run: |
+          test -f signing/beta.keystore || { echo "ERROR: signing/beta.keystore missing from repo"; exit 1; }
+
+      - name: Fetch PRoot (verified against Termux index)
+        run: bash tools/fetch-proot.sh
+
+      - name: Pick newest Code-OSS engine release
+        run: |
+          TAG="$(gh release list --limit 50 --json tagName -q '.[].tagName' | grep '^engine-' | head -n1 || true)"
+          if [ -z "$TAG" ]; then
+            echo "::warning::No engine release yet. APK builds, but first-run setup will stop at the engine step. Run 'build-engine'."
+            exit 0
+          fi
+          mkdir -p /tmp/eng && gh release download "$TAG" -D /tmp/eng -p 'engine.tar.xz.sha256'
+          SHA="$(cut -d' ' -f1 /tmp/eng/engine.tar.xz.sha256)"
+          URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/engine.tar.xz"
+          jq -n --arg v "$TAG" --arg u "$URL" --arg s "$SHA" '{version:$v,url:$u,sha256:$s,strip:1}' > app/src/main/assets/engine.json
+          cat app/src/main/assets/engine.json
+
+      - name: Tool logos for Tools & Runtimes (optional, falls back to initials)
+        continue-on-error: true
+        run: |
+          npm install --no-save --prefix /tmp/si simple-icons
+          node tools/gen-tool-icons.js /tmp/si app/src/main/assets/builtin/vscoderoid-tools/icons.json
+
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.10.2" }
+      - name: Build signed release APK
+        env:
+          VERSION_CODE: ${{ github.run_number }}
+          VERSION_NAME: 1.0.${{ github.run_number }}
+        run: gradle --no-daemon :app:assembleRelease
+
+      - name: Verify signature
+        run: |
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -n1)
+          "$ANDROID_HOME"/build-tools/*/apksigner verify --print-certs "$APK" | head -n5
+
+      - name: Publish release
+        run: |
+          TAG="v1.0.${{ github.run_number }}"
+          cp app/build/outputs/apk/release/*.apk "VScoderoid-Pro-$TAG.apk"
+          sha256sum "VScoderoid-Pro-$TAG.apk" | cut -d' ' -f1 > "VScoderoid-Pro-$TAG.apk.sha256"   # read by the in-app updater
+          gh release create "$TAG" "VScoderoid-Pro-$TAG.apk" "VScoderoid-Pro-$TAG.apk.sha256" --title "VScoderoid Pro $TAG" \
+            --notes "Automatic build of ${{ github.sha }}" --latest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VScoderoid-Pro-apk
+          path: VScoderoid-Pro-*.apk

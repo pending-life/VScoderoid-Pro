@@ -1,0 +1,64 @@
+{
+  "name": "vscoderoid-tools",
+  "displayName": "VScoderoid Tools & Runtimes",
+  "description": "Install, update, repair and remove languages, databases and dev tools in the shared Debian environment. Detects what the terminal installs.",
+  "version": "1.0.0",
+  "publisher": "vscoderoid",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "extensionKind": [
+    "workspace"
+  ],
+  "categories": [
+    "Other"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished",
+    "onView:vscoderoid.tools.sidebar",
+    "onCommand:vscoderoid.tools.open",
+    "onCommand:vscoderoid.debug.run"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "vscoderoidTools",
+          "title": "Toolchain",
+          "icon": "media/toolbox.svg"
+        }
+      ]
+    },
+    "views": {
+      "vscoderoidTools": [
+        {
+          "type": "webview",
+          "id": "vscoderoid.tools.sidebar",
+          "name": "Toolchain"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "vscoderoid.tools.open",
+        "title": "Toolchain: Open"
+      },
+      {
+        "command": "vscoderoid.tools.refresh",
+        "title": "Toolchain: Refresh"
+      },
+      {
+        "command": "vscoderoid.debug.run",
+        "title": "Debug: Start (detects the language of the open file)"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "vscoderoid.debug.run",
+        "key": "f5",
+        "when": "!inDebugMode && debuggersAvailable"
+      }
+    ]
+  }
+}
