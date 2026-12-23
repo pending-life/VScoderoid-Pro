@@ -12,8 +12,34 @@ import java.io.File
  *  - Before that permission exists (it is only requested at the first "Open Folder"): a private folder inside the app, so setup and the IDE work without it.
  *  - "In the app's storage" folders live in filesDir/projects. The Debian system and the engine are in filesDir/debian and are never offered.
  */
+enum class WorkspaceAccessMode { SAF, FSA }
+
 class WorkspaceStore(private val ctx: Context) {
     private val prefs = ctx.getSharedPreferences("workspace", Context.MODE_PRIVATE)
+    private val modePrefs = ctx.getSharedPreferences("workspace_mode", Context.MODE_PRIVATE)
+    private val saf = SafWorkspaceBridge(ctx)
+
+    fun hasAccessMode(): Boolean = modePrefs.contains("mode")
+    fun accessMode(): WorkspaceAccessMode? = modePrefs.getString("mode", null)?.let {
+        runCatching { WorkspaceAccessMode.valueOf(it) }.getOrNull()
+    }
+    fun setAccessMode(mode: WorkspaceAccessMode) {
+        if (mode == WorkspaceAccessMode.FSA && !hasAllFiles())
+            throw SecurityException("Full Storage Access requires All Files Access permission")
+        modePrefs.edit().putString("mode", mode.name).commit()
+    }
+    fun selectedSafUri(): Uri? = saf.selectedUri()
+    fun directPathForSelectedSaf(): String? = selectedSafUri()?.let { uriToPath(it) }
+    fun savedDirectPath(): String? = prefs.getString("direct_path", null)
+        ?: prefs.getString("path", null)?.takeUnless { it.startsWith(File(ctx.filesDir, "saf-workspaces").path) }
+
+    fun selectSafWorkspace(uri: Uri): File = saf.select(uri)
+    fun ensureSafWorkspace(): File? = saf.selectedUri()?.let { runCatching { saf.select(it) }.getOrNull() }
+    fun syncSafWorkspace(force: Boolean = false) {
+        if (accessMode() == WorkspaceAccessMode.SAF) runCatching { saf.sync(force) }
+    }
+    fun hasSafWorkspace(): Boolean = saf.selectedUri() != null
+    fun clearSafWorkspace() { saf.clearSelection() }
 
     /** The old location (internal private storage). Never deleted by the app; its projects are only COPIED to the new place. */
     private val oldProjects = File(ctx.filesDir, "projects")
@@ -38,16 +64,30 @@ class WorkspaceStore(private val ctx: Context) {
 
     var path: String
         get() {
-            var saved = prefs.getString("path", null)
-            // a folder that was chosen in the old internal location now lives in the app's external storage (after the copy finished)
-            if (saved != null && appStorageAvailable() && prefs.getBoolean("migrated", false) && saved.startsWith(oldProjects.path + "/")) {
-                val moved = File(appProjects, saved.removePrefix(oldProjects.path + "/"))
-                if (moved.isDirectory) { saved = moved.path; prefs.edit().putString("path", saved).apply() }
+            return when (accessMode()) {
+                WorkspaceAccessMode.SAF -> saf.currentMirror()?.absolutePath ?: privateDefault.path
+                WorkspaceAccessMode.FSA -> {
+                    check(hasAllFiles()) { "Full Storage Access is not available. Grant All Files Access or choose SAF." }
+                    var saved = savedDirectPath()
+                    // Migrate old private project paths without ever treating a SAF mirror as a direct workspace.
+                    if (saved != null && appStorageAvailable() && prefs.getBoolean("migrated", false) && saved.startsWith(oldProjects.path + "/")) {
+                        val moved = File(appProjects, saved.removePrefix(oldProjects.path + "/"))
+                        if (moved.isDirectory) { saved = moved.path; prefs.edit().putString("direct_path", saved).apply() }
+                    }
+                    saved?.takeIf { !it.startsWith(File(ctx.filesDir, "saf-workspaces").path) }
+                        ?: Config.DEFAULT_WORKSPACE
+                }
+                null -> if (hasAllFiles()) Config.DEFAULT_WORKSPACE else privateDefault.path
             }
-            if (saved != null) return if (isPublic(saved) && !hasAllFiles()) privateDefault.path else saved
-            return if (hasAllFiles()) Config.DEFAULT_WORKSPACE else privateDefault.path
         }
-        set(v) { prefs.edit().putString("path", v).apply() }
+        set(v) {
+            if (accessMode() == WorkspaceAccessMode.SAF) {
+                // SAF paths are derived from the selected tree URI; do not overwrite the direct path.
+                prefs.edit().putString("saf_last_mirror", v).apply()
+            } else {
+                prefs.edit().putString("path", v).putString("direct_path", v).apply()
+            }
+        }
 
     val isDefaultPublic get() = path == Config.DEFAULT_WORKSPACE
 
@@ -61,7 +101,7 @@ class WorkspaceStore(private val ctx: Context) {
 
     /** The public default folder + .nomedia, independent of which workspace is open (so it is always there once access exists). */
     fun ensureDefaultPublic() {
-        if (!hasAllFiles()) return
+        if (!hasAllFiles() || accessMode() == WorkspaceAccessMode.SAF) return
         try {
             val d = File(Config.DEFAULT_WORKSPACE)
             if (!d.isDirectory) d.mkdirs()

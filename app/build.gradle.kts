@@ -48,6 +48,7 @@ android {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("androidx.activity:activity-ktx:1.9.3")
     implementation("androidx.work:work-runtime:2.9.1")   // once-a-day, battery-friendly update discovery
     implementation("org.apache.commons:commons-compress:1.27.1")

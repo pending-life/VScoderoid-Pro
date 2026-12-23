@@ -7,7 +7,6 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.provider.Settings
 import android.view.Gravity
 import android.view.KeyEvent
@@ -47,7 +46,8 @@ class MainActivity : ComponentActivity() {
 
     private var userStopped = false
     private var setupError: String? = null
-    private var pendingChooser = false
+    private var pendingFsaPermission = false
+    private var modePickerShown = false
     private var folderDialog: StyledDialog? = null
     private var askedNotifications = false
     private var loadedToken = ""
@@ -83,12 +83,20 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (pendingChooser) {                                   // came back from the All-files-access settings page
-            pendingChooser = false
-            if (ws.hasAllFiles()) { ws.ensureDefaultPublic(); web.post { showFolderDialog() } }
+        if (pendingFsaPermission) {
+            pendingFsaPermission = false
+            if (ws.hasAllFiles()) completeFsaSelection() else showWorkspaceModePicker()
         }
-        if (ws.hasAllFiles()) ws.ensureDefaultPublic()          // the hidden default folder + .nomedia come back if they were deleted
-        proceed(); handleIntent(intent); web.removeCallbacks(themeSync); web.post(themeSync) }
+        if (ws.accessMode() == WorkspaceAccessMode.FSA && !ws.hasAllFiles() &&
+            IdeService.status != IdeService.Status.STOPPED && IdeService.status != IdeService.Status.FAILED &&
+            IdeService.status != IdeService.Status.STOPPING) {
+            showStatus("Stopping IDE", "Full Storage Access was revoked. Stopping the server before offering SAF or FSA again...", indeterminate = true)
+            IdeService.stop(this)
+            return
+        }
+        if (ws.hasAllFiles() && ws.accessMode() == WorkspaceAccessMode.FSA) ws.ensureDefaultPublic()
+        proceed(); handleIntent(intent); web.removeCallbacks(themeSync); web.post(themeSync)
+    }
 
     override fun onPause() { web.removeCallbacks(themeSync); super.onPause() }
 
@@ -140,8 +148,6 @@ class MainActivity : ComponentActivity() {
 
     // ---------------------------------------------------------------- flow
 
-    private fun hasStorageAccess() = Environment.isExternalStorageManager()
-
     private fun setupComplete() = SetupManager(this, paths, ProotRunner(paths, ws)).isComplete()
 
     /** No permission is needed here: setup and the IDE run from the app's own storage. "All files access" is asked only at the first Open Folder. */
@@ -159,10 +165,16 @@ class MainActivity : ComponentActivity() {
             }
             return
         }
+        if (IdeService.wasUserStopped(this) || !ws.hasAccessMode() ||
+            (ws.accessMode() == WorkspaceAccessMode.FSA && !ws.hasAllFiles())) {
+            showWorkspaceModePicker()
+            return
+        }
         when (IdeService.status) {
             IdeService.Status.READY -> showWeb()
+            IdeService.Status.STOPPING -> showStatus("Stopping IDE", "Waiting for the server and pending workspace writes to finish...", indeterminate = true)
             IdeService.Status.STARTING -> showStatus("Starting IDE", "Almost there...", indeterminate = true)
-            IdeService.Status.FAILED -> {}                       // error screen stays until the user retries
+            IdeService.Status.FAILED -> {}
             IdeService.Status.STOPPED -> if (!userStopped) startIde()
         }
     }
@@ -175,11 +187,71 @@ class MainActivity : ComponentActivity() {
 
     private fun showProgressWaiting() = showStatus("Preparing", "Starting the setup...", indeterminate = true)
 
+    private fun showWorkspaceModePicker() {
+        if (modePickerShown && statusPane.visibility == View.VISIBLE) return
+        modePickerShown = true
+        webPane.visibility = View.GONE
+        statusPane.visibility = View.VISIBLE
+        statusPane.showWorkspaceModes(
+            onSaf = {
+                modePickerShown = false
+                ws.setAccessMode(WorkspaceAccessMode.SAF)
+                val mirror = ws.ensureSafWorkspace()
+                if (mirror != null) startIde() else pickFolder.launch(null)
+            },
+            onFsa = {
+                modePickerShown = false
+                if (!ws.hasAllFiles()) requestFsaPermission() else completeFsaSelection()
+            }
+        )
+    }
+
+    private fun requestFsaPermission() {
+        pendingFsaPermission = true
+        val candidates = listOf(
+            Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")),
+            Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+        )
+        var opened = false
+        for (candidate in candidates) {
+            try { startActivity(candidate); opened = true; break } catch (_: Exception) {}
+        }
+        if (!opened) {
+            pendingFsaPermission = false
+            showStatus("Permission unavailable", "Android could not open the All Files Access settings page.", "Back") { showWorkspaceModePicker() }
+        }
+    }
+
+    private fun completeFsaSelection() {
+        if (!ws.hasAllFiles()) { showWorkspaceModePicker(); return }
+        try {
+            ws.setAccessMode(WorkspaceAccessMode.FSA)
+            val direct = ws.directPathForSelectedSaf() ?: ws.savedDirectPath() ?: Config.DEFAULT_WORKSPACE
+            ws.path = direct
+            ws.ensureDefaultPublic()
+            startIde()
+        } catch (e: Exception) {
+            showStatus("Full Storage Access unavailable", e.message ?: "Cannot use direct storage access.", "Choose another mode") { showWorkspaceModePicker() }
+        }
+    }
+
     private fun startIde() {
+        modePickerShown = false
+        if (!ws.hasAccessMode()) { showWorkspaceModePicker(); return }
+        if (ws.accessMode() == WorkspaceAccessMode.FSA && !ws.hasAllFiles()) {
+            showStatus("Permission required", "FSA needs All Files Access. Grant it in Android Settings to continue.", "Grant access") { requestFsaPermission() }
+            return
+        }
+        if (ws.accessMode() == WorkspaceAccessMode.SAF && ws.ensureSafWorkspace() == null) {
+            showStatus("Choose SAF folder", "Select a folder to create its private SyncMirror.", "Choose folder") { pickFolder.launch(null) }
+            return
+        }
         ws.ensure().onFailure {
             showStatus("Workspace problem", it.message ?: "Cannot open workspace", "Choose folder") { chooseFolder() }
             return
         }
+        userStopped = false
         showStatus("Starting IDE", "Please wait...", indeterminate = true)
         IdeService.start(this)
     }
@@ -187,11 +259,13 @@ class MainActivity : ComponentActivity() {
     private fun onIdeStatus(s: IdeService.Status, msg: String?) {
         when (s) {
             IdeService.Status.READY -> showWeb()
+            IdeService.Status.STOPPING -> showStatus("Stopping IDE", "Waiting for the server to stop completely...", indeterminate = true)
             IdeService.Status.STARTING -> showStatus("Starting IDE", "Please wait...", indeterminate = true)
             IdeService.Status.FAILED -> showStatus("IDE failed", msg ?: "Unknown error", "Retry") { startIde() }
             IdeService.Status.STOPPED -> {
-                userStopped = true; loadedToken = ""
-                showStatus("IDE stopped", "The IDE server is not running.", "Start IDE") { userStopped = false; startIde() }
+                loadedToken = ""
+                if (IdeService.wasUserStopped(this)) { userStopped = true; showWorkspaceModePicker() }
+                else showStatus("IDE stopped", "The IDE server is not running.", "Start IDE") { userStopped = false; startIde() }
             }
         }
     }
@@ -201,31 +275,19 @@ class MainActivity : ComponentActivity() {
     /** The IDE's own "Open Folder" box is replaced by this choice (see Inject.OPEN_FOLDER_JS). */
     private fun chooseFolder() {
         if (folderDialog?.isShowing == true) return
-        if (!ws.hasAllFiles()) {
-            folderDialog = StyledDialog(this)
-                .title("Allow access to your files")
-                .message("To open folders from your device, VScoderoid Pro needs \"All files access\". Turn it on, then come back.")
-                .button("Cancel")
-                .button("Continue", primary = true) {
-                    pendingChooser = true
-                    try { startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName"))) }
-                    catch (_: Exception) { startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
-                }.show()
-            return
-        }
-        ws.ensureDefaultPublic()
+        // All-files access is the direct-path option, not a prerequisite. SAF remains available
+        // on Android versions/devices where the user does not grant MANAGE_EXTERNAL_STORAGE.
+        if (ws.hasAllFiles()) ws.ensureDefaultPublic()
         showFolderDialog()
     }
 
     private fun showFolderDialog() {
         if (folderDialog?.isShowing == true) return
-        folderDialog = StyledDialog(this)
+        val dialog = StyledDialog(this)
             .title("Where is the folder?")
-            .message("A folder in Documents, Download or on an SD card needs the system picker to show all of its files.")
-            .button("In the app's storage") { showAppStorageDialog() }
-            .button("Cancel")
-            .button("On the device", primary = true) { pickFolder.launch(null) }
-            .show()
+            .message(if (ws.accessMode() == WorkspaceAccessMode.SAF) "Choose a folder through Android SAF. VScoderoid will work in a private SyncMirror and synchronize changes." else "Choose a folder on the device. FSA works directly in the selected folder without a SyncMirror.")
+        if (ws.accessMode() != WorkspaceAccessMode.SAF) dialog.button("In the app's storage") { showAppStorageDialog() }
+        folderDialog = dialog.button("Cancel").button("On the device", primary = true) { pickFolder.launch(null) }.show()
     }
 
     /** Only the user's own project folders are listed. The Debian system and the engine (filesDir/debian) are never shown here. */
@@ -280,20 +342,45 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun onFolderPicked(uri: Uri) {
-        val p = WorkspaceStore.uriToPath(uri)
-        if (p == null) { Toast.makeText(this, "Could not use that folder. Pick a folder in internal storage or on an SD card.", Toast.LENGTH_LONG).show(); return }
-        applyWorkspace(p)
+        modePickerShown = false
+        val previousWorkspacePath = runCatching { ws.path }.getOrNull()
+        if (ws.accessMode() == WorkspaceAccessMode.SAF) {
+            runCatching { ws.selectSafWorkspace(uri) }
+                .onSuccess {
+                    applyWorkspace(it.absolutePath, previousWorkspacePath)
+                    Toast.makeText(this, "SAF folder connected. Changes synchronize through SyncMirror.", Toast.LENGTH_LONG).show()
+                }
+                .onFailure { Toast.makeText(this, "Could not connect this folder: ${it.message}", Toast.LENGTH_LONG).show(); showWorkspaceModePicker() }
+            return
+        }
+        if (ws.accessMode() == WorkspaceAccessMode.FSA) {
+            if (!ws.hasAllFiles()) { requestFsaPermission(); return }
+            val directPath = WorkspaceStore.uriToPath(uri)
+            if (directPath == null) {
+                Toast.makeText(this, "This folder provider has no direct filesystem path. Choose SAF for this folder.", Toast.LENGTH_LONG).show()
+                showWorkspaceModePicker(); return
+            }
+            applyWorkspace(directPath, previousWorkspacePath)
+            return
+        }
+        showWorkspaceModePicker()
     }
 
     /** Makes [p] the /workspace of the IDE. The IDE server restarts with the new folder; the page reloads when it is ready. */
-    private fun applyWorkspace(p: String) {
-        val same = ws.path == p
+    private fun applyWorkspace(p: String, previousWorkspacePath: String? = null) {
+        // Compare against the path that was active BEFORE changing or clearing a
+        // SAF selection. ws.path is dynamic and can already point at the new mirror.
+        val oldPath = previousWorkspacePath ?: runCatching { ws.path }.getOrDefault("")
         ws.path = p
         ws.ensure().onFailure { Toast.makeText(this, it.message, Toast.LENGTH_LONG).show(); return }
-        if (same) { Toast.makeText(this, "This folder is already open", Toast.LENGTH_SHORT).show(); return }
+        if (oldPath == p) {
+            Toast.makeText(this, "This folder is already open", Toast.LENGTH_SHORT).show()
+            return
+        }
         Toast.makeText(this, "Opening ${File(p).name.ifEmpty { p }}", Toast.LENGTH_SHORT).show()
-        if (IdeService.status == IdeService.Status.STOPPED || IdeService.status == IdeService.Status.FAILED) { loadedToken = ""; startIde() }
-        else { loadedToken = ""; IdeService.restart(this) }
+        loadedToken = ""
+        if (IdeService.status == IdeService.Status.STOPPED || IdeService.status == IdeService.Status.FAILED) startIde()
+        else IdeService.restart(this)
     }
 
     // ---------------------------------------------------------------- UI

@@ -4,3 +4,5 @@ local.properties
 *.iml
 .idea/
 app/src/main/jniLibs/
+/signing/*.keystore
+/local.properties

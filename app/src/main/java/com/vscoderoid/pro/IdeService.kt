@@ -23,13 +23,18 @@ import java.util.concurrent.TimeUnit
 /** Foreground service that supervises the single IDE server process (node + Code-OSS server inside Debian/PRoot). */
 class IdeService : Service() {
 
-    enum class Status { STOPPED, STARTING, READY, FAILED }
+    enum class Status { STOPPED, STOPPING, STARTING, READY, FAILED }
 
     companion object {
         const val ACTION_START = "com.vscoderoid.pro.START"
         const val ACTION_STOP = "com.vscoderoid.pro.STOP"
         const val ACTION_RESTART = "com.vscoderoid.pro.RESTART"
         private const val CHANNEL = "ide"
+        private const val LIFECYCLE_PREFS = "ide_lifecycle"
+        private const val KEY_USER_STOPPED = "user_stopped"
+
+        fun wasUserStopped(ctx: Context): Boolean =
+            ctx.getSharedPreferences(LIFECYCLE_PREFS, Context.MODE_PRIVATE).getBoolean(KEY_USER_STOPPED, false)
 
         @Volatile var status: Status = Status.STOPPED
         @Volatile var token: String = ""
@@ -37,7 +42,11 @@ class IdeService : Service() {
 
         private fun send(ctx: Context, action: String) =
             ContextCompat.startForegroundService(ctx, Intent(ctx, IdeService::class.java).setAction(action))
-        fun start(ctx: Context) = send(ctx, ACTION_START)
+        fun start(ctx: Context) {
+            ctx.getSharedPreferences(LIFECYCLE_PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_USER_STOPPED, false).commit()
+            publish(Status.STARTING)
+            send(ctx, ACTION_START)
+        }
         fun restart(ctx: Context) = send(ctx, ACTION_RESTART)
         fun stop(ctx: Context) = send(ctx, ACTION_STOP)
 
@@ -47,7 +56,11 @@ class IdeService : Service() {
     @Volatile private var process: Process? = null
     @Volatile private var stopping = false
     @Volatile private var restartRequested = false
+    @Volatile private var stopInFlight = false
+    @Volatile private var startAfterStop = false
+    @Volatile private var stopStartId = 0
     private var supervisor: Thread? = null
+    @Volatile private var guardThread: Thread? = null
     private lateinit var paths: Paths
     private lateinit var ws: WorkspaceStore
     private lateinit var proot: ProotRunner
@@ -69,45 +82,93 @@ class IdeService : Service() {
         ServiceCompat.startForeground(this, 1, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         when (intent?.action) {
             ACTION_STOP -> {
-                stopping = true
-                preview.stop()
-                Thread { killProcess() }.start()
-                stopSelf()
+                synchronized(this) {
+                    stopStartId = maxOf(stopStartId, startId)
+                    if (!stopInFlight) {
+                        stopInFlight = true
+                        stopping = true
+                        publish(Status.STOPPING)
+                        guardThread?.interrupt()
+                        preview.stop()
+                        Thread({
+                            // Wait until the IDE process has actually exited before declaring STOPPED.
+                            killProcess()
+                            try { supervisor?.join() } catch (_: InterruptedException) {}
+                            // Flush pending SAF writes only after Linux has stopped writing the mirror.
+                            ws.syncSafWorkspace(force = true)
+                            synchronized(this) {
+                                if (startAfterStop) {
+                                    startAfterStop = false
+                                    stopInFlight = false
+                                    stopping = false
+                                    getSharedPreferences(LIFECYCLE_PREFS, Context.MODE_PRIVATE)
+                                        .edit().putBoolean(KEY_USER_STOPPED, false).commit()
+                                    startSupervisor()
+                                } else {
+                                    getSharedPreferences(LIFECYCLE_PREFS, Context.MODE_PRIVATE)
+                                        .edit().putBoolean(KEY_USER_STOPPED, true).commit()
+                                    publish(Status.STOPPED)
+                                    stopForeground(STOP_FOREGROUND_REMOVE)
+                                    stopInFlight = false
+                                    stopSelfResult(stopStartId)
+                                }
+                            }
+                        }, "ide-stop").start()
+                    }
+                }
             }
             ACTION_RESTART -> {
-                if (supervisor?.isAlive == true) { restartRequested = true; Thread { killProcess() }.start() }
-                else startSupervisor()
+                synchronized(this) {
+                    if (stopInFlight) startAfterStop = true
+                    else {
+                        getSharedPreferences(LIFECYCLE_PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_USER_STOPPED, false).apply()
+                        if (supervisor?.isAlive == true) { restartRequested = true; Thread { killProcess() }.start() }
+                        else { stopping = false; startSupervisor() }
+                    }
+                }
             }
-            else -> if (supervisor?.isAlive != true) startSupervisor()
+            else -> {
+                synchronized(this) {
+                    getSharedPreferences(LIFECYCLE_PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_USER_STOPPED, false).apply()
+                    if (stopInFlight) startAfterStop = true
+                    else {
+                        stopping = false
+                        if (supervisor?.isAlive != true) startSupervisor()
+                    }
+                }
+            }
         }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
         stopping = true
+        guardThread?.interrupt()
         preview.stop()
-        Thread { killProcess() }.start()
+        killProcess()
         super.onDestroy()
     }
 
     /** While the IDE runs: if the user deletes the workspace folder or its .nomedia file, they are made again within seconds. */
-    @Volatile private var guarding = false
     private fun startGuard() {
-        if (guarding) return
-        guarding = true
-        Thread({
+        if (guardThread?.isAlive == true) return
+        guardThread = Thread({
             while (!stopping) {
-                try { ws.ensure(); if (ws.hasAllFiles()) ws.ensureDefaultPublic() } catch (_: Exception) {}
+                try {
+                    ws.ensure()
+                    if (ws.accessMode() == WorkspaceAccessMode.FSA && ws.hasAllFiles()) ws.ensureDefaultPublic()
+                    // WorkspaceStore only synchronizes when SAF mode is explicitly selected.
+                    ws.syncSafWorkspace()
+                } catch (_: Exception) {}
                 try { Thread.sleep(2000) } catch (_: InterruptedException) { break }
             }
-            guarding = false
-        }, "workspace-guard").start()
+        }, "workspace-guard").also { it.start() }
     }
 
     private fun startSupervisor() {
+        stopping = false; restartRequested = false
         preview.start()
         startGuard()
-        stopping = false; restartRequested = false
         supervisor = Thread({ supervise() }, "ide-supervisor").also { it.start() }
     }
 
@@ -118,13 +179,16 @@ class IdeService : Service() {
                 publish(Status.STARTING)
                 ws.ensure().onFailure { publish(Status.FAILED, it.message); return }
                 Scripts.install(this, paths)
+                if (stopping) break
                 Scripts.installBuiltinExtensions(this, paths)
+                if (stopping) break
                 token = newToken()
                 val pb = try { proot.command("exec ${Config.SCRIPTS_DIR}/start-ide.sh",
                     mapOf("VSC_PORT" to Config.IDE_PORT.toString())) }
                     catch (e: Exception) { publish(Status.FAILED, e.message); return }
                 val p = pb.start()
                 process = p
+                if (stopping) { killProcess(); break }
                 // destroy() closes the stream while this thread is reading it. That IOException used to be uncaught, and an uncaught
                 // exception in ANY thread ends the whole app ("VScoderoid Pro keeps stopping") each time the IDE was restarted.
                 Thread({ try { p.inputStream.bufferedReader().forEachLine { log.i(it) } } catch (_: Exception) {} }, "ide-log").start()
@@ -174,10 +238,15 @@ class IdeService : Service() {
         return t
     }
 
-    private fun killProcess() {
+    @Synchronized private fun killProcess() {
         val p = process ?: return
-        p.destroy()
-        if (!p.waitFor(3, TimeUnit.SECONDS)) p.destroyForcibly()
+        try {
+            if (p.isAlive) {
+                p.destroy()
+                if (!p.waitFor(3, TimeUnit.SECONDS)) p.destroyForcibly()
+            }
+        } catch (_: Exception) { try { p.destroyForcibly() } catch (_: Exception) {} }
+        finally { if (process === p) process = null }
     }
 
     private fun ensureChannel() {

@@ -91,6 +91,17 @@ jobs:
           npm install --no-save --prefix /tmp/si simple-icons
           node tools/gen-tool-icons.js /tmp/si app/src/main/assets/builtin/vscoderoid-tools/icons.json
 
+      - name: Verify workspace mode and SAF sync source
+        run: |
+          set -euo pipefail
+          test -f app/src/main/java/com/vscoderoid/pro/SafWorkspaceBridge.kt
+          grep -q 'WorkspaceAccessMode.SAF' app/src/main/java/com/vscoderoid/pro/MainActivity.kt
+          grep -q 'WorkspaceAccessMode.FSA' app/src/main/java/com/vscoderoid/pro/MainActivity.kt
+          grep -q 'SYNC_INTERVAL_MS' app/src/main/java/com/vscoderoid/pro/SafWorkspaceBridge.kt
+          grep -q 'preserveRemoteConflict' app/src/main/java/com/vscoderoid/pro/SafWorkspaceBridge.kt
+          grep -q 'applyWorkspace' app/src/main/java/com/vscoderoid/pro/MainActivity.kt
+          echo "SAF/FSA source gates passed."
+
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.10.2" }
       - name: Build signed release APK
@@ -101,8 +112,10 @@ jobs:
 
       - name: Verify signature
         run: |
-          APK=$(ls app/build/outputs/apk/release/*.apk | head -n1)
-          "$ANDROID_HOME"/build-tools/*/apksigner verify --print-certs "$APK" | head -n5
+          APK=$(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' -print -quit)
+          test -s "$APK"
+          "$ANDROID_HOME"/build-tools/*/apksigner verify --verbose "$APK"
+          sha256sum "$APK"
 
       - name: Publish release
         run: |
